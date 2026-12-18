@@ -208,7 +208,7 @@ const DB_NAME = "GrandTreeDB_v17_Clean";
             interaction: { rotationSpeed: 1.4, grabRadius: 0.25 }
         };
 
-        const STATE = { mode: 'TREE', focusTarget: null, focusType: 0, hand: { detected: false, x: 0, y: 0 }, rotation: { x: 0, y: 0 }, uiVisible: true, cameraVisible: true };
+        const STATE = { mode: 'TREE', focusTarget: null, focusType: 0, hand: { detected: false, x: 0, y: 0, gesture: 'NONE' }, rotation: { x: 0, y: 0 }, uiVisible: true, cameraVisible: true };
         let manualRotateState = { x: 0, y: 0 };
         const FONT_STYLES = { 'style1': { font: "'Ma Shan Zheng', cursive", spacing: "4px", shadow: "2px 2px 8px rgba(180,50,50,0.8)", transform: "none" }, 'style2': { font: "'Cinzel', serif", spacing: "6px", shadow: "0 0 20px rgba(255,215,0,0.5)", transform: "none" }, 'style3': { font: "'Great Vibes', cursive", spacing: "1px", shadow: "0 0 15px rgba(255,200,255,0.7)", transform: "none" }, 'style4': { font: "'Monoton', cursive", spacing: "1px", shadow: "0 0 10px #fff", transform: "none" }, 'style5': { font: "'Abril Fatface', cursive", spacing: "0px", shadow: "0 5px 15px rgba(0,0,0,0.8)", transform: "none" } };
 
@@ -453,10 +453,17 @@ window.addEventListener('keydown', (e) => {
 
         // ---------- 摄像头 / 手势：带可见状态与重试 ----------
         let CAM_STATE = 'idle', camStream = null, camStarting = false;
+        let HAND_MODEL_STATE = 'idle';
 
         function camHint() {
             switch (CAM_STATE) {
-                case 'live': return STATE.hand.detected ? ' · 手势识别中' : ' · 等待手势（20-30cm）';
+                case 'live': {
+                    if (HAND_MODEL_STATE === 'loading') return ' · 手势模型加载中…';
+                    if (HAND_MODEL_STATE === 'error') return ' · 手势模型加载失败：点『重试』';
+                    if (!STATE.hand.detected) return ' · 等待手势（张开=散开 / 握拳=聚合 / 捏合=抓照片）';
+                    const names = { OPEN: '张开手掌 → 散开', FIST: '握拳 → 聚合', PINCH: '捏合 → 抓照片' };
+                    return ' · 识别：' + (names[STATE.hand.gesture] || '请调整手势');
+                }
                 case 'requesting': return ' · 摄像头连接中…';
                 case 'denied': return ' · 摄像头权限被拒：点『重试』';
                 case 'busy': return ' · 摄像头被其他页面占用：关掉后用『重试』';
@@ -526,14 +533,24 @@ window.addEventListener('keydown', (e) => {
         }
 
         async function initMediaPipe() {
+            if (HAND_MODEL_STATE === 'loading') return;
+            HAND_MODEL_STATE = 'loading';
+            refreshHint();
             await startCamera();
             try {
                 const v = await FilesetResolver.forVisionTasks("https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.3/wasm");
                 const opts = (delegate) => ({ baseOptions: { modelAssetPath: "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task", delegate: delegate }, runningMode: "VIDEO", numHands: 1 });
                 try { handLandmarker = await HandLandmarker.createFromOptions(v, opts("GPU")); }
                 catch (errGPU) { console.warn('GPU delegate failed, retry CPU', errGPU); handLandmarker = await HandLandmarker.createFromOptions(v, opts("CPU")); }
+                HAND_MODEL_STATE = 'ready';
                 predictWebcam();
-            } catch (e) { console.warn('hand model failed', e); }
+            } catch (e) {
+                HAND_MODEL_STATE = 'error';
+                console.warn('hand model failed', e);
+                const b = document.getElementById('cam-retry');
+                if (b) b.classList.add('show');
+            }
+            refreshHint();
         }
 
         (function bindCamRetry() {
@@ -545,8 +562,77 @@ window.addEventListener('keydown', (e) => {
             if (camStream) camStream.getTracks().forEach(t => { try { t.stop(); } catch (e) {} });
         });
         function renderWebcamPreview(){const c=document.getElementById('webcam-canvas'),x=c.getContext('2d',{willReadFrequently:true});function d(){if(videoElement.readyState>=2)x.drawImage(videoElement,0,0,c.width,c.height);requestAnimationFrame(d)}d()}
-        let lvt=-1,lastDetect=0;async function predictWebcam(){if(videoElement&&handLandmarker&&videoElement.readyState>=2&&videoElement.currentTime!==lvt){const now=performance.now();if(now-lastDetect>=(IS_MOBILE?70:33)){lastDetect=now;lvt=videoElement.currentTime;try{const r=handLandmarker.detectForVideo(videoElement,now);processGestures(r);refreshHint();document.getElementById('cam-status').classList.toggle('active',r.landmarks.length>0);}catch(e){console.warn(e);}}}requestAnimationFrame(predictWebcam);}
-        function processGestures(r){if(r.landmarks&&r.landmarks.length>0){STATE.hand.detected=true;const lm=r.landmarks[0];STATE.hand.x=(lm[9].x-0.5)*2;STATE.hand.y=(lm[9].y-0.5)*2;const thumb=lm[4],index=lm[8],wrist=lm[0],middle=lm[12];const pd=Math.hypot(thumb.x-index.x,thumb.y-index.y);const od=Math.hypot(middle.x-wrist.x,middle.y-wrist.y);if(STATE.mode==='FOCUS'){if(pd>0.1)setMode('SCATTER');return;}if(pd<0.05&&STATE.mode!=='FOCUS')triggerPhotoGrab();else if(od>0.4)setMode('SCATTER');else if(od<0.2)setMode('TREE');}else STATE.hand.detected=false;}
+        let lvt=-1,lastDetect=0;
+        async function predictWebcam(){
+            if(videoElement&&handLandmarker&&videoElement.readyState>=2&&videoElement.currentTime!==lvt){
+                const now=performance.now();
+                if(now-lastDetect>=(IS_MOBILE?70:33)){
+                    lastDetect=now;lvt=videoElement.currentTime;
+                    try{
+                        const r=handLandmarker.detectForVideo(videoElement,now);
+                        processGestures(r);
+                        refreshHint();
+                        document.getElementById('cam-status').classList.toggle('active',r.landmarks.length>0);
+                    }catch(e){console.warn(e);}
+                }
+            }
+            requestAnimationFrame(predictWebcam);
+        }
+        function landmarkDist(a,b){return Math.hypot(a.x-b.x,a.y-b.y);}
+        function classifyHandGesture(lm){
+            const wrist=lm[0];
+            const palmLen=Math.max(1e-4,landmarkDist(wrist,lm[9]));
+            const fingers=[[5,6,8],[9,10,12],[13,14,16],[17,18,20]].map(([mcp,pip,tip])=>{
+                const wristMcp=Math.max(1e-4,landmarkDist(wrist,lm[mcp]));
+                const wristPip=Math.max(1e-4,landmarkDist(wrist,lm[pip]));
+                const wristTip=landmarkDist(wrist,lm[tip]);
+                const extension=wristTip/wristMcp;
+                const straight=wristTip/wristPip;
+                return { extension, straight, extended: extension>1.3 && straight>1.06, curled: extension<1.2 || straight<1.0 };
+            });
+            const extended=fingers.filter(f=>f.extended).length;
+            const curled=fingers.filter(f=>f.curled).length;
+            const pinch=landmarkDist(lm[4],lm[8])/palmLen;
+            if(pinch<0.42 && (extended>=1 || fingers[0].extension>1.25)) return 'PINCH';
+            if(extended>=3) return 'OPEN';
+            if(curled>=3 && extended<=1) return 'FIST';
+            return 'NONE';
+        }
+        window.__classifyHandGesture=classifyHandGesture;
+        const GESTURE_STABLE_MS=240,GESTURE_COOLDOWN_MS=650,GESTURE_RELEASE_MS=180;
+        const gestureTracker={candidate:'NONE',candidateSince:0,active:'NONE',lastActionAt:0,lastSeenAt:0};
+        function resetGestureCandidate(now){gestureTracker.candidate='NONE';gestureTracker.candidateSince=now;}
+        function processGestures(r){
+            const now=performance.now();
+            if(r.landmarks&&r.landmarks.length>0){
+                STATE.hand.detected=true;
+                gestureTracker.lastSeenAt=now;
+                const lm=r.landmarks[0];
+                STATE.hand.x=(lm[9].x-0.5)*2;
+                STATE.hand.y=(lm[9].y-0.5)*2;
+                const gesture=classifyHandGesture(lm);
+                STATE.hand.gesture=gesture;
+                if(gesture!==gestureTracker.candidate){gestureTracker.candidate=gesture;gestureTracker.candidateSince=now;}
+                if(gesture==='NONE'){
+                    if(gestureTracker.active!=='NONE' && now-gestureTracker.candidateSince>=GESTURE_RELEASE_MS) gestureTracker.active='NONE';
+                    return;
+                }
+                const stableFor=now-gestureTracker.candidateSince;
+                const cooledDown=now-gestureTracker.lastActionAt>=GESTURE_COOLDOWN_MS;
+                if(gesture!==gestureTracker.active && stableFor>=GESTURE_STABLE_MS && cooledDown){
+                    gestureTracker.active=gesture;
+                    gestureTracker.lastActionAt=now;
+                    if(gesture==='PINCH') triggerPhotoGrab();
+                    else if(gesture==='OPEN') setMode('SCATTER');
+                    else if(gesture==='FIST') setMode('TREE');
+                }
+            }else{
+                STATE.hand.detected=false;
+                STATE.hand.gesture='NONE';
+                if(gestureTracker.candidate!=='NONE') resetGestureCandidate(now);
+                if(gestureTracker.active!=='NONE' && now-gestureTracker.lastSeenAt>=GESTURE_RELEASE_MS) gestureTracker.active='NONE';
+            }
+        }
 
         window.setupEvents=()=>{
             window.addEventListener('resize',()=>{camera.aspect=window.innerWidth/window.innerHeight;camera.updateProjectionMatrix();renderer.setSize(window.innerWidth,window.innerHeight);composer.setSize(window.innerWidth,window.innerHeight)});
